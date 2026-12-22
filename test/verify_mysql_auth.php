@@ -239,8 +239,12 @@ $invited = $auth->register('invited@example.com', null, ['provider' => 'local'],
 $assert(is_string($deliveredToken) && $deliveredToken !== '',
     'Valid MySQL invitation was not delivered');
 $storedInvited = $db->select('user', ['id' => $invited['id']], ['limit' => 1])->fetch();
-$assert($storedInvited['token'] === hash('sha256', $deliveredToken),
-    'MySQL invited account does not have the delivered token');
+$assert(!empty($storedInvited['token']) && $storedInvited['token'] !== $deliveredToken,
+    'MySQL invited account does not have an opaque stored token');
+$assert($auth->passwd_reset($deliveredToken, 'setup-secret')['id'] === $invited['id'],
+    'MySQL invitation could not set the account password');
+$assert(!empty($auth->get_credential('local', 'invited@example.com')['verified_at']),
+    'MySQL invitation did not verify the recipient');
 $auth->params['invitation_callback'] = null;
 
 echo "MySQL 8 DBAuth registration, roles, login, pagination, password reset, credential verification and deletion passed.\n";

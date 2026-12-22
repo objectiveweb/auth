@@ -847,6 +847,96 @@ class DBAuthSqliteTest extends TestCase
         }
     }
 
+    public function testInvitationVerifiesOnlyTheDeliveredCredentialAndEnablesRecovery(): void
+    {
+        $auth = self::$auth;
+        $controller = new AuthController($auth);
+        $address = 'db-invitation-recipient@example.com';
+        $otherAddress = 'db-invitation-other@example.com';
+        $invitation = null;
+        $recoveries = [];
+        $previousInvitation = $auth->params['invitation_callback'];
+        $previousRecovery = $auth->params['token_callback'];
+        $auth->params['invitation_callback'] = static function (
+            array $user, array $credentials, string $token
+        ) use (&$invitation): void {
+            $invitation = compact('credentials', 'token');
+        };
+        $auth->params['token_callback'] = static function (array $credential) use (&$recoveries): void {
+            $recoveries[] = $credential;
+        };
+
+        try {
+            $user = $auth->register($address);
+            $auth->create_credential($user['id'], 'local', $otherAddress);
+            $auth->create_credential($user['id'], 'oauth', $otherAddress);
+            // In the sorted local credentials, "other" precedes "recipient".
+            $proof = $auth->issue_credential_token($user['id'], 'local', $otherAddress);
+            $auth->invite($user['id']);
+
+            $this->assertSame([$otherAddress], array_column($invitation['credentials'], 'uid'));
+            $this->assertNull($auth->get_credential('local', $otherAddress)['verified_at']);
+            $this->assertFalse($auth->verify_credential_token('local', $otherAddress, $invitation['token']));
+            $this->assertSame(hash('sha256', $proof), $auth->get_credential('local', $otherAddress)['token']);
+            $controller->postPassword(['uid' => $otherAddress]);
+            $this->assertSame([], $recoveries);
+
+            $this->assertSame($user['id'], $controller->postToken([
+                'token' => $invitation['token'],
+                'password' => 'set-secret',
+                'confirm' => 'set-secret',
+            ])['id']);
+
+            $this->assertNotNull($auth->get_credential('local', $otherAddress)['verified_at']);
+            $this->assertNull($auth->get_credential('local', $address)['verified_at']);
+            $this->assertNull($auth->get_credential('oauth', $otherAddress)['verified_at']);
+            $controller->postPassword(['uid' => $otherAddress]);
+            $controller->postPassword(['uid' => $address]);
+            $this->assertSame([$otherAddress], array_column($recoveries, 'uid'));
+
+            $this->expectException(UserException::class);
+            $this->expectExceptionCode(404);
+            $auth->passwd_reset($invitation['token'], 'replay-secret');
+        } finally {
+            $auth->params['invitation_callback'] = $previousInvitation;
+            $auth->params['token_callback'] = $previousRecovery;
+        }
+    }
+
+    public function testChangingInvitationRecipientRevokesSetupWithoutChangingPassword(): void
+    {
+        $auth = self::$auth;
+        $address = 'db-invite-rename@example.com';
+        $renamed = 'db-invite-renamed@example.com';
+        $token = null;
+        $previous = $auth->params['invitation_callback'];
+        $auth->params['invitation_callback'] = static function (
+            array $user, array $credentials, string $delivered
+        ) use (&$token): void {
+            $token = $delivered;
+        };
+
+        try {
+            $user = $auth->register($address, null, [], true);
+            $auth->rename_credential($user['id'], 'local', $address, 'local', $renamed);
+            $auth->rename_credential($user['id'], 'local', $renamed, 'local', $address);
+            try {
+                $auth->passwd_reset($token, 'set-secret');
+                $this->fail('The original setup token was accepted after renaming its recipient');
+            } catch (UserException $exception) {
+                $this->assertSame(404, $exception->getCode());
+            }
+
+            $this->assertNull($auth->get($user['id'])['password']);
+            $this->assertNull($auth->get_credential('local', $address)['verified_at']);
+            $reset = $auth->update_token($user['id']);
+            $auth->passwd_reset($reset, 'reset-secret');
+            $this->assertNull($auth->get_credential('local', $address)['verified_at']);
+        } finally {
+            $auth->params['invitation_callback'] = $previous;
+        }
+    }
+
     public function testInvitationCallbackReceivesSanitizedUser(): void
     {
         $captured = null;

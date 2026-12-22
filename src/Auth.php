@@ -200,9 +200,62 @@ abstract class Auth
     {
         $callback = $this->requireInvitationCallback($reset);
         $user = $this->sanitize_user($this->get($userId));
+        $credentials = [];
+        if ($reset) {
+            $token = $this->update_token($userId);
+            $credentials = $this->get_credentials($userId);
+        } else {
+            $token = $this->issueInvitationToken($userId, $credentials);
+        }
+        call_user_func($callback, $user, $credentials, $token);
+    }
+
+    protected const INVITATION_TOKEN_PREFIX = 'inv.';
+
+    protected function issueInvitationToken(int|string $userId, array &$credentials): string
+    {
         $token = $this->update_token($userId);
         $credentials = $this->get_credentials($userId);
-        call_user_func($callback, $user, $credentials, $token);
+
+        return $token;
+    }
+
+    protected function invitationRecipient(array $credentials): ?array
+    {
+        foreach ($credentials as $credential) {
+            if (in_array($credential['provider'], ['local', 'email'], true)
+                && filter_var($credential['uid'], FILTER_VALIDATE_EMAIL)) {
+                return $credential;
+            }
+        }
+
+        return null;
+    }
+
+    protected function createInvitationToken(array $recipient): string
+    {
+        $prefix = self::INVITATION_TOKEN_PREFIX . self::hash() . '.';
+
+        return $prefix . $this->invitationFingerprint($prefix, $recipient);
+    }
+
+    protected function invitationRecipientForToken(string $token, array $credentials): ?array
+    {
+        $separator = strrpos($token, '.');
+        $prefix = substr($token, 0, $separator + 1);
+        $fingerprint = substr($token, $separator + 1);
+        foreach ($credentials as $credential) {
+            if (hash_equals($this->invitationFingerprint($prefix, $credential), $fingerprint)) {
+                return $credential;
+            }
+        }
+
+        return null;
+    }
+
+    private function invitationFingerprint(string $prefix, array $credential): string
+    {
+        return substr(hash('sha256', $prefix . $credential['provider'] . "\0" . $credential['uid']), 0, 32);
     }
 
     public function user_can(string $ability, mixed ...$args): bool|array

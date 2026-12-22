@@ -13,6 +13,7 @@ class BasicAuth extends \Objectiveweb\Auth
 {
     private array $users = [];
     private array $credentials = [];
+    private array $invitedUsers = [];
     private int $nextId = 1;
 
     public function __construct(array $passwd = [], array $params = [])
@@ -190,7 +191,7 @@ class BasicAuth extends \Objectiveweb\Auth
             }
         } catch (\Throwable $exception) {
             // Roll back the new in-memory identity on invitation failure.
-            unset($this->users[$userId], $this->credentials[$provider][$uid]);
+            unset($this->users[$userId], $this->credentials[$provider][$uid], $this->invitedUsers[$userId]);
             if (($this->credentials[$provider] ?? []) === []) {
                 unset($this->credentials[$provider]);
             }
@@ -219,6 +220,7 @@ class BasicAuth extends \Objectiveweb\Auth
 
         // Apply password replacement and reset-token revocation together.
         $this->users[$resolved] = array_replace($this->users[$resolved], $changes);
+        unset($this->invitedUsers[$resolved]);
         return true;
     }
 
@@ -244,10 +246,24 @@ class BasicAuth extends \Objectiveweb\Auth
                 continue;
             }
 
+            $recipient = null;
+            if (isset($this->invitedUsers[$userId])) {
+                $recipient = $this->invitationRecipientForToken($token, $this->get_credentials($userId));
+                if ($recipient === null) {
+                    throw new UserException('Hash not found', 404);
+                }
+            }
+
             $this->users[$userId][$this->params['password']] = self::hash($password);
             $this->users[$userId][$tokenField] = null;
+            unset($this->invitedUsers[$userId]);
             if (is_string($expiresField) && $expiresField !== '') {
                 $this->users[$userId][$expiresField] = null;
+            }
+
+            if ($recipient !== null) {
+                $credential = &$this->credentials[$recipient['provider']][$recipient['uid']];
+                $credential['verified_at'] ??= date('Y-m-d H:i:s');
             }
 
             return $this->sanitize_user($this->users[$userId]);
@@ -299,7 +315,7 @@ class BasicAuth extends \Objectiveweb\Auth
         }
 
         $this->audit('user.deleted', $resolved);
-        unset($this->users[$resolved]);
+        unset($this->users[$resolved], $this->invitedUsers[$resolved]);
         foreach ($this->credentials as $provider => $records) {
             foreach ($records as $uid => $credential) {
                 if (($credential['user_id'] ?? null) == $resolved) {
@@ -316,6 +332,24 @@ class BasicAuth extends \Objectiveweb\Auth
 
     public function update_token($user_id)
     {
+        return $this->storeResetToken($user_id, self::hash());
+    }
+
+    protected function issueInvitationToken(int|string $userId, array &$credentials): string
+    {
+        $credentials = $this->get_credentials($userId);
+        $recipient = $this->invitationRecipient($credentials);
+        if ($recipient === null) {
+            return $this->update_token($userId);
+        }
+
+        $credentials = [$recipient];
+
+        return $this->storeResetToken($userId, $this->createInvitationToken($recipient));
+    }
+
+    private function storeResetToken($user_id, string $token): string
+    {
         $resolved = $this->resolveUserId($user_id, $this->params['id']);
         if ($resolved === null || !isset($this->users[$resolved])) {
             throw new UserException('Token not found', 404);
@@ -326,8 +360,12 @@ class BasicAuth extends \Objectiveweb\Auth
             throw new UserException('Token support is disabled', 400);
         }
 
-        $token = self::hash();
         $this->users[$resolved][$tokenField] = self::hash($token);
+        if (str_starts_with($token, self::INVITATION_TOKEN_PREFIX)) {
+            $this->invitedUsers[$resolved] = true;
+        } else {
+            unset($this->invitedUsers[$resolved]);
+        }
         $expiresField = $this->params['token_expires_field'];
         if (is_string($expiresField) && $expiresField !== '') {
             $this->users[$resolved][$expiresField] = date(
@@ -605,6 +643,7 @@ class BasicAuth extends \Objectiveweb\Auth
         $credential['uid'] = $newUid;
         if ($provider !== $newProvider || $uid !== $newUid) {
             $credential['verified_at'] = null;
+            $this->revokeInvitationToken($userid);
         }
         $credential['token'] = null;
         $credential['token_expires_at'] = null;
@@ -623,8 +662,26 @@ class BasicAuth extends \Objectiveweb\Auth
             throw new UserException('A user must have at least one credential', 409);
         }
         unset($this->credentials[$provider][$uid]);
+        $this->revokeInvitationToken($userid);
+
         return true;
     }
+
+    private function revokeInvitationToken($userId): void
+    {
+        $field = $this->params['token'];
+        if (empty($field) || !isset($this->invitedUsers[$userId])) {
+            return;
+        }
+
+        unset($this->invitedUsers[$userId]);
+        $this->users[$userId][$field] = null;
+        $expiresField = $this->params['token_expires_field'];
+        if (is_string($expiresField) && $expiresField !== '') {
+            $this->users[$userId][$expiresField] = null;
+        }
+    }
+
 
     private function resolveUserId(mixed $value, string $key): int|string|null
     {

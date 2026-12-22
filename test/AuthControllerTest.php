@@ -681,6 +681,7 @@ class AuthControllerTest extends TestCase
         $this->assertSame('local', $captured['credentials'][0]['provider']);
         $this->assertNotEmpty($captured['token']);
         $this->assertSame($user['id'], $auth->passwd_reset($captured['token'], 'set-secret')['id']);
+        $this->assertNotNull($auth->get_credential('local', 'new-invite@example.com')['verified_at']);
         $this->assertSame($user['id'], $auth->login('new-invite@example.com', 'set-secret')['id']);
     }
 

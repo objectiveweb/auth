@@ -463,13 +463,17 @@ class DBAuth extends \Objectiveweb\Auth
         // the write, while still in a transaction, so an expired redemption
         // rolls back both the password change and token consumption.
         return $this->db->transaction(function (DB $db) use (
-            $payload, $where, $user, $tokenExpiresField
+            $payload, $where, $user, $tokenExpiresField, $token
         ): array {
             $updated = $db->update(
                 (string) $this->params['table'],
                 $payload,
                 $where
             );
+
+            if ($updated === 1 && str_starts_with((string) $token, self::INVITATION_TOKEN_PREFIX)) {
+                $this->verifyInvitationRecipient($user[$this->params['id']], (string) $token);
+            }
 
             if ($updated !== 1 || (
                 is_string($tokenExpiresField)
@@ -646,11 +650,51 @@ class DBAuth extends \Objectiveweb\Auth
 
     public function update_token($user_id)
     {
+        return $this->storeResetToken($user_id, self::hash());
+    }
+
+    protected function issueInvitationToken(int|string $userId, array &$credentials): string
+    {
+        return $this->db->transaction(function () use ($userId, &$credentials): string {
+            $this->lockCredentialOwner($userId);
+            $credentials = $this->get_credentials($userId);
+            $recipient = $this->invitationRecipient($credentials);
+            if ($recipient === null) {
+                return $this->update_token($userId);
+            }
+
+            $token = $this->storeResetToken($userId, $this->createInvitationToken($recipient));
+            $credentials = [$recipient];
+
+            return $token;
+        });
+    }
+
+    private function verifyInvitationRecipient(int|string $userId, string $token): void
+    {
+        $recipient = $this->invitationRecipientForToken($token, $this->get_credentials($userId));
+        if ($recipient === null) {
+            throw new UserException('Hash not found', 404);
+        }
+
+        if (empty($recipient['verified_at'])) {
+            $this->db->update($this->params['credentials_table'], [
+                'verified_at' => date('Y-m-d H:i:s'),
+            ], [
+                'user_id' => $userId,
+                'provider' => $recipient['provider'],
+                'uid' => $recipient['uid'],
+                'verified_at' => null,
+            ]);
+        }
+    }
+
+    private function storeResetToken(int|string $userId, string $token): string
+    {
         if (empty($this->params['token'])) {
             throw new UserException('Token support is disabled', 400);
         }
 
-        $token = self::hash();
         $payload = [$this->params['token'] => $this->resetTokenDigest($token)];
         $tokenExpiresField = $this->params['token_expires_field'];
         if (is_string($tokenExpiresField) && $tokenExpiresField !== '') {
@@ -658,7 +702,7 @@ class DBAuth extends \Objectiveweb\Auth
             $payload[$tokenExpiresField] = date('Y-m-d H:i:s', time() + $ttl);
         }
 
-        $updated = $this->userTable->update($user_id, $payload)['updated'];
+        $updated = $this->userTable->update($userId, $payload)['updated'];
 
         if ($updated !== 1) {
             throw new UserException('Token not found', 404);
@@ -959,51 +1003,49 @@ class DBAuth extends \Objectiveweb\Auth
         string $newProvider,
         string $newUid
     ): array {
-        $credential = $this->get_credential($provider, $uid);
-        if (!$credential || ($credential['user_id'] ?? null) != $userid) {
-            throw new UserException('Credential not found', 404);
-        }
-        $newProvider = trim($newProvider);
-        $newUid = trim($newUid);
-        if ($newProvider === '' || $newUid === '') {
-            throw new UserException('Provider and uid are required', 400);
-        }
-        $duplicate = $this->get_credential($newProvider, $newUid);
-        if (
-            ($provider !== $newProvider || $uid !== $newUid)
-            && $duplicate
-        ) {
-            throw new UserException('Credential already registered', 409);
-        }
-        $this->db->update($this->params['credentials_table'], [
-            'provider' => $newProvider,
-            'uid' => $newUid,
-            // Changing either identity component requires fresh proof.
-            'verified_at' => ($provider === $newProvider && $uid === $newUid)
-                ? ($credential['verified_at'] ?? null) : null,
-            'token' => null,
-            'token_expires_at' => null,
-        ], [
-            'user_id' => $userid,
-            'provider' => $provider,
-            'uid' => $uid,
-        ]);
-        return $this->get_credential($newProvider, $newUid);
+        return $this->db->transaction(function () use ($userid, $provider, $uid, $newProvider, $newUid): array {
+            $this->lockCredentialOwner($userid);
+            $credential = $this->get_credential($provider, $uid);
+            if (!$credential || ($credential['user_id'] ?? null) != $userid) {
+                throw new UserException('Credential not found', 404);
+            }
+            $newProvider = trim($newProvider);
+            $newUid = trim($newUid);
+            if ($newProvider === '' || $newUid === '') {
+                throw new UserException('Provider and uid are required', 400);
+            }
+            $duplicate = $this->get_credential($newProvider, $newUid);
+            if (
+                ($provider !== $newProvider || $uid !== $newUid)
+                && $duplicate
+            ) {
+                throw new UserException('Credential already registered', 409);
+            }
+            $this->db->update($this->params['credentials_table'], [
+                'provider' => $newProvider,
+                'uid' => $newUid,
+                // Changing either identity component requires fresh proof.
+                'verified_at' => ($provider === $newProvider && $uid === $newUid)
+                    ? ($credential['verified_at'] ?? null) : null,
+                'token' => null,
+                'token_expires_at' => null,
+            ], [
+                'user_id' => $userid,
+                'provider' => $provider,
+                'uid' => $uid,
+            ]);
+            if ($provider !== $newProvider || $uid !== $newUid) {
+                $this->revokeInvitationToken($userid);
+            }
+
+            return $this->get_credential($newProvider, $newUid);
+        });
     }
 
     public function delete_credential($userid, string $provider, string $uid): bool
     {
         return $this->db->transaction(function (DB $db) use ($userid, $provider, $uid): bool {
-            // Serialize deletions for this user using its stable parent row.
-            // A no-op UPDATE takes an exclusive row lock on MySQL/PostgreSQL
-            // and a write lock on SQLite, without database-specific SQL.
-            // Read the credential and its count only after acquiring the lock.
-            $idField = (string) $this->params['id'];
-            $db->update(
-                (string) $this->params['table'],
-                [$idField => $userid],
-                [$idField => $userid]
-            );
+            $this->lockCredentialOwner($userid);
 
             $credential = $this->get_credential($provider, $uid);
             if (!$credential || ($credential['user_id'] ?? null) != $userid) {
@@ -1022,8 +1064,41 @@ class DBAuth extends \Objectiveweb\Auth
                 throw new UserException('Credential not found', 404);
             }
 
+            $this->revokeInvitationToken($userid);
+
             return true;
         });
+    }
+
+    private function lockCredentialOwner($userId): void
+    {
+        // Serialize identity changes with password setup on the owner row.
+        $idField = (string) $this->params['id'];
+        $this->db->update(
+            (string) $this->params['table'],
+            [$idField => $userId],
+            [$idField => $userId]
+        );
+    }
+
+    private function revokeInvitationToken($userId): void
+    {
+        $field = $this->params['token'];
+        if (empty($field)) {
+            return;
+        }
+
+        $idField = $this->params['id'];
+        $user = $this->db->select($this->params['table'], [$idField => $userId])->fetch();
+        $digest = (string) ($user[$field] ?? '');
+        if (str_starts_with($digest, self::INVITATION_TOKEN_PREFIX)) {
+            $payload = [$field => null];
+            $expiresField = $this->params['token_expires_field'];
+            if (is_string($expiresField) && $expiresField !== '') {
+                $payload[$expiresField] = null;
+            }
+            $this->db->update($this->params['table'], $payload, [$idField => $userId, $field => $digest]);
+        }
     }
 
     public function get_credentials($user_id, $key = 'id'): array
@@ -1480,7 +1555,12 @@ class DBAuth extends \Objectiveweb\Auth
 
     private function resetTokenDigest(string $token): string
     {
-        return hash('sha256', $token);
+        $digest = hash('sha256', $token);
+        if (str_starts_with($token, self::INVITATION_TOKEN_PREFIX)) {
+            return self::INVITATION_TOKEN_PREFIX . substr($digest, strlen(self::INVITATION_TOKEN_PREFIX));
+        }
+
+        return $digest;
     }
 
     private function intersectUserIds(?array $current, array $next): array
