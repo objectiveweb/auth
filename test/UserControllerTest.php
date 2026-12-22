@@ -202,7 +202,9 @@ class UserControllerTest extends TestCase
         $this->assertIsArray($received);
         $this->assertSame($user['id'], $received['user']['id']);
         $this->assertNotEmpty($received['token']);
-        $this->assertSame(hash('sha256', $received['token']), $auth->get($user['id'])['token']);
+        $this->assertNotSame($received['token'], $auth->get($user['id'])['token']);
+        $auth->passwd_reset($received['token'], 'setup-password');
+        $this->assertNotNull($auth->get_credential('local', 'admin-invited@example.com')['verified_at']);
     }
 
     public function testPostMissingUid(): void
